@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+#
+# Validate the structure of metacpan-cpan-extracted-lite
+#
+# Checks:
+#   - Each distro is in the correct first-letter directory
+#   - Every distro has at least one metadata file (META.json or META.yml)
+#   - Reports statistics about the repository contents
+#
+# Usage:
+#   bin/validate [--strict]
+#
+# With --strict, exit non-zero on any warnings (useful for CI).
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+DISTROS_DIR="$REPO_DIR/distros"
+
+STRICT=false
+[ "${1:-}" = "--strict" ] && STRICT=true
+
+ERRORS=0
+WARNINGS=0
+
+error() {
+    echo "ERROR: $1" >&2
+    ERRORS=$((ERRORS + 1))
+}
+
+warn() {
+    echo "WARN:  $1" >&2
+    WARNINGS=$((WARNINGS + 1))
+}
+
+# --- Check directory structure ---
+
+TOTAL_DISTROS=0
+TOTAL_FILES=0
+HAS_META_JSON=0
+HAS_META_YML=0
+HAS_MAKEFILE_PL=0
+HAS_BUILD_PL=0
+HAS_DIST_INI=0
+
+for letter_dir in "$DISTROS_DIR"/*/; do
+    [ -d "$letter_dir" ] || continue
+    LETTER=$(basename "$letter_dir")
+
+    for distro_dir in "$letter_dir"*/; do
+        [ -d "$distro_dir" ] || continue
+        DISTRO=$(basename "$distro_dir")
+        TOTAL_DISTROS=$((TOTAL_DISTROS + 1))
+
+        # Check first letter matches directory (case-insensitive)
+        EXPECTED_LETTER="${DISTRO:0:1}"
+        LETTER_LC=$(echo "$LETTER" | tr '[:upper:]' '[:lower:]')
+        EXPECTED_LC=$(echo "$EXPECTED_LETTER" | tr '[:upper:]' '[:lower:]')
+        if [ "$EXPECTED_LC" != "$LETTER_LC" ]; then
+            error "$DISTRO is in $LETTER/ but its name starts with $EXPECTED_LETTER"
+        fi
+
+        # Count files
+        FILE_COUNT=$(find "$distro_dir" -type f | wc -l | tr -d ' ')
+        TOTAL_FILES=$((TOTAL_FILES + FILE_COUNT))
+
+        if [ "$FILE_COUNT" -eq 0 ]; then
+            error "$DISTRO has no files"
+        fi
+
+        # Check metadata
+        HAS_META=false
+        [ -f "$distro_dir/META.json" ] && { HAS_META=true; HAS_META_JSON=$((HAS_META_JSON + 1)); }
+        [ -f "$distro_dir/META.yml" ] && { HAS_META=true; HAS_META_YML=$((HAS_META_YML + 1)); }
+
+        if ! $HAS_META; then
+            warn "$DISTRO has no META.json or META.yml"
+        fi
+
+        # Track build systems
+        [ -f "$distro_dir/Makefile.PL" ] && HAS_MAKEFILE_PL=$((HAS_MAKEFILE_PL + 1))
+        [ -f "$distro_dir/Build.PL" ] && HAS_BUILD_PL=$((HAS_BUILD_PL + 1))
+        [ -f "$distro_dir/dist.ini" ] && HAS_DIST_INI=$((HAS_DIST_INI + 1))
+    done
+done
+
+# --- Report ---
+
+echo ""
+echo "=== metacpan-cpan-extracted-lite validation ==="
+echo ""
+echo "Distributions:  $TOTAL_DISTROS"
+echo "Total files:    $TOTAL_FILES"
+echo ""
+echo "Metadata:"
+echo "  META.json:    $HAS_META_JSON"
+echo "  META.yml:     $HAS_META_YML"
+echo ""
+echo "Build systems:"
+echo "  Makefile.PL:  $HAS_MAKEFILE_PL"
+echo "  Build.PL:     $HAS_BUILD_PL"
+echo "  dist.ini:     $HAS_DIST_INI"
+echo ""
+
+# Distribution by letter
+echo "Distribution by letter:"
+for letter_dir in "$DISTROS_DIR"/*/; do
+    [ -d "$letter_dir" ] || continue
+    LETTER=$(basename "$letter_dir")
+    COUNT=$(find "$letter_dir" -maxdepth 1 -type d ! -path "$letter_dir" | wc -l | tr -d ' ')
+    echo "  $LETTER: $COUNT"
+done
+echo ""
+
+# --- Summary ---
+
+if [ $ERRORS -gt 0 ]; then
+    echo "FAILED: $ERRORS error(s), $WARNINGS warning(s)"
+    exit 1
+elif [ $WARNINGS -gt 0 ] && $STRICT; then
+    echo "FAILED (strict): $WARNINGS warning(s)"
+    exit 1
+elif [ $WARNINGS -gt 0 ]; then
+    echo "OK with $WARNINGS warning(s)"
+    exit 0
+else
+    echo "OK: all checks passed"
+    exit 0
+fi

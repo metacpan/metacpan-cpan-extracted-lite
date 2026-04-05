@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+#
+# Add a CPAN distribution to metacpan-cpan-extracted-lite
+#
+# Usage:
+#   bin/add-distro DISTRIBUTION-NAME
+#   bin/add-distro Try-Tiny
+#   bin/add-distro Moose
+#
+# Downloads the latest release from MetaCPAN API, extracts it,
+# and places it in the correct distros/<first-letter>/ directory.
+#
+
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+    echo "Usage: $0 DISTRIBUTION-NAME" >&2
+    echo "Example: $0 Try-Tiny" >&2
+    exit 1
+fi
+
+DIST_NAME="$1"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+DISTROS_DIR="$REPO_DIR/distros"
+
+# Determine the first letter directory
+FIRST_CHAR="${DIST_NAME:0:1}"
+TARGET_DIR="$DISTROS_DIR/$FIRST_CHAR/$DIST_NAME"
+
+if [ -d "$TARGET_DIR" ]; then
+    echo "Error: $TARGET_DIR already exists" >&2
+    exit 1
+fi
+
+# Fetch distribution info from MetaCPAN API
+echo "Fetching latest release info for $DIST_NAME..."
+RELEASE_INFO=$(curl -s "https://fastapi.metacpan.org/v1/release/$DIST_NAME" 2>/dev/null)
+
+if echo "$RELEASE_INFO" | grep -q '"code":404'; then
+    echo "Error: Distribution '$DIST_NAME' not found on MetaCPAN" >&2
+    exit 1
+fi
+
+DOWNLOAD_URL=$(echo "$RELEASE_INFO" | python3 -c "import sys,json; print(json.load(sys.stdin)['download_url'])" 2>/dev/null)
+
+if [ -z "$DOWNLOAD_URL" ]; then
+    echo "Error: Could not determine download URL for '$DIST_NAME'" >&2
+    exit 1
+fi
+
+echo "Downloading from $DOWNLOAD_URL..."
+
+TMPDIR=$(mktemp -d)
+trap "rm -rf $TMPDIR" EXIT
+
+ARCHIVE="$TMPDIR/$(basename "$DOWNLOAD_URL")"
+curl -sL "$DOWNLOAD_URL" -o "$ARCHIVE"
+
+echo "Extracting..."
+
+# Determine archive type and extract
+case "$ARCHIVE" in
+    *.tar.gz|*.tgz)
+        tar xzf "$ARCHIVE" -C "$TMPDIR"
+        ;;
+    *.zip)
+        unzip -q "$ARCHIVE" -d "$TMPDIR"
+        ;;
+    *)
+        echo "Error: Unknown archive format: $ARCHIVE" >&2
+        exit 1
+        ;;
+esac
+
+# Find the extracted directory (should be the only new dir besides the archive)
+EXTRACTED=$(find "$TMPDIR" -maxdepth 1 -type d ! -path "$TMPDIR" | head -1)
+
+if [ -z "$EXTRACTED" ]; then
+    echo "Error: Could not find extracted directory" >&2
+    exit 1
+fi
+
+# Create the target first-letter directory if needed
+mkdir -p "$DISTROS_DIR/$FIRST_CHAR"
+
+# Move to the correct location
+mv "$EXTRACTED" "$TARGET_DIR"
+
+echo "Added $DIST_NAME to $TARGET_DIR"
+
+# Show summary
+FILE_COUNT=$(find "$TARGET_DIR" -type f | wc -l | tr -d ' ')
+echo "  Files: $FILE_COUNT"
+[ -f "$TARGET_DIR/META.json" ] && echo "  META.json: present" || echo "  META.json: missing"
+[ -f "$TARGET_DIR/META.yml" ] && echo "  META.yml: present" || echo "  META.yml: missing"
