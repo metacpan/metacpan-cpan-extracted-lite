@@ -1,0 +1,15 @@
+# Binary file types — mark as binary for proper git grep behavior
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.bmp binary
+*.xcf binary
+*.gz binary
+*.tar binary
+*.zip binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.pdf binary
