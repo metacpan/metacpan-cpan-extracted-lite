@@ -1,0 +1,16 @@
+name: Integrity Check
+
+on:
+  push:
+    branches: [master]
+    paths: ['distros/**']
+  pull_request:
+    paths: ['distros/**']
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run integrity check
+        run: perl bin/check-integrity

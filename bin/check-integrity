@@ -1,0 +1,340 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use File::Find;
+use File::Basename;
+use File::Spec;
+use JSON::PP;
+use Getopt::Long;
+
+=head1 NAME
+
+check-integrity - Validate CPAN distribution extracts in this repository
+
+=head1 SYNOPSIS
+
+    bin/check-integrity              # Human-readable report
+    bin/check-integrity --json       # Machine-readable JSON output
+    bin/check-integrity --manifest   # Generate MANIFEST.json
+    bin/check-integrity --strict     # Exit non-zero on any warning
+
+=head1 DESCRIPTION
+
+Checks each distribution under C<distros/> for structural integrity:
+
+=over 4
+
+=item * Directory naming follows CPAN convention (first letter matches case)
+
+=item * META.json and/or META.yml are present and parseable
+
+=item * Build infrastructure exists (Makefile.PL or Build.PL)
+
+=item * Perl modules exist (lib/ directory with .pm files)
+
+=item * No non-CPAN content (binary files, archives, non-Perl projects)
+
+=back
+
+=cut
+
+my $json_output;
+my $manifest;
+my $strict;
+
+GetOptions(
+    'json'     => \$json_output,
+    'manifest' => \$manifest,
+    'strict'   => \$strict,
+) or die "Usage: $0 [--json] [--manifest] [--strict]\n";
+
+my $distros_dir = 'distros';
+die "Error: $distros_dir/ directory not found. Run from repository root.\n"
+    unless -d $distros_dir;
+
+my @results;
+my %stats = (
+    total           => 0,
+    has_meta_json   => 0,
+    has_meta_yml    => 0,
+    has_makefile_pl => 0,
+    has_build_pl    => 0,
+    has_lib         => 0,
+    has_pm_files    => 0,
+    issues_found    => 0,
+);
+
+opendir my $dh, $distros_dir or die "Cannot open $distros_dir: $!\n";
+my @letter_dirs = sort grep { -d "$distros_dir/$_" && $_ !~ /^\./ } readdir $dh;
+closedir $dh;
+
+for my $letter (@letter_dirs) {
+    my $letter_path = "$distros_dir/$letter";
+    opendir my $ldh, $letter_path or next;
+    my @distros = sort grep { -d "$letter_path/$_" && $_ !~ /^\./ } readdir $ldh;
+    closedir $ldh;
+
+    for my $distro (@distros) {
+        my $path = "$letter_path/$distro";
+        $stats{total}++;
+
+        my %entry = (
+            directory => "$letter/$distro",
+            name      => $distro,
+            version   => undef,
+            issues    => [],
+            files     => {},
+        );
+
+        # Check files
+        my $has_meta_json   = -f "$path/META.json";
+        my $has_meta_yml    = -f "$path/META.yml";
+        my $has_makefile_pl = -f "$path/Makefile.PL";
+        my $has_build_pl    = -f "$path/Build.PL";
+        my $has_lib         = -d "$path/lib";
+
+        $entry{files} = {
+            'META.json'   => $has_meta_json ? JSON::PP::true : JSON::PP::false,
+            'META.yml'    => $has_meta_yml  ? JSON::PP::true : JSON::PP::false,
+            'Makefile.PL' => $has_makefile_pl ? JSON::PP::true : JSON::PP::false,
+            'Build.PL'    => $has_build_pl ? JSON::PP::true : JSON::PP::false,
+            'lib/'        => $has_lib ? JSON::PP::true : JSON::PP::false,
+        };
+
+        $stats{has_meta_json}++   if $has_meta_json;
+        $stats{has_meta_yml}++    if $has_meta_yml;
+        $stats{has_makefile_pl}++ if $has_makefile_pl;
+        $stats{has_build_pl}++    if $has_build_pl;
+        $stats{has_lib}++         if $has_lib;
+
+        # Count .pm files
+        my $pm_count = 0;
+        if ($has_lib) {
+            find(sub { $pm_count++ if /\.pm$/ }, "$path/lib");
+        }
+        # Also check root for .pm files
+        find({ wanted => sub { $pm_count++ if /\.pm$/ }, no_chdir => 1 },
+             $path) if !$pm_count;
+        $entry{pm_file_count} = $pm_count;
+        $stats{has_pm_files}++ if $pm_count > 0;
+
+        # Parse META.json for version/name
+        if ($has_meta_json) {
+            my $meta = _parse_meta_json("$path/META.json");
+            if ($meta) {
+                $entry{name}    = $meta->{name} // $distro;
+                $entry{version} = $meta->{version};
+                if ($meta->{_has_perl_escape}) {
+                    push @{$entry{issues}}, {
+                        severity => 'low',
+                        message  => 'META.json contains Perl \\@ escape (technically invalid JSON)',
+                    };
+                }
+            }
+            else {
+                push @{$entry{issues}}, {
+                    severity => 'medium',
+                    message  => 'META.json exists but cannot be parsed as valid JSON',
+                };
+            }
+        }
+
+        # Fallback to META.yml for version
+        if (!defined $entry{version} && $has_meta_yml) {
+            my ($name, $version) = _parse_meta_yml("$path/META.yml");
+            $entry{name}    = $name    if defined $name;
+            $entry{version} = $version if defined $version;
+        }
+
+        # Check: directory casing matches distribution name
+        my $expected_letter = substr($distro, 0, 1);
+        if ($expected_letter ne $letter) {
+            push @{$entry{issues}}, {
+                severity => 'high',
+                message  => "Directory '$letter/' does not match distro initial "
+                          . "'$expected_letter' (expected '$expected_letter/$distro')",
+            };
+        }
+
+        # Check: has at least one META file
+        if (!$has_meta_json && !$has_meta_yml) {
+            push @{$entry{issues}}, {
+                severity => 'low',
+                message  => 'No META.json or META.yml found',
+            };
+        }
+
+        # Check: has build infrastructure
+        if (!$has_makefile_pl && !$has_build_pl) {
+            push @{$entry{issues}}, {
+                severity => 'medium',
+                message  => 'No Makefile.PL or Build.PL found',
+            };
+        }
+
+        # Check: has Perl modules
+        if ($pm_count == 0) {
+            push @{$entry{issues}}, {
+                severity => 'high',
+                message  => 'No .pm files found — may not be a Perl distribution',
+            };
+        }
+
+        # Check: embedded archives
+        my @archives;
+        find(sub {
+            push @archives, $File::Find::name
+                if /\.(tar\.gz|tgz|tar\.bz2|tar|zip)$/i;
+        }, $path);
+        if (@archives) {
+            push @{$entry{issues}}, {
+                severity => 'medium',
+                message  => sprintf('Contains %d embedded archive(s): %s',
+                    scalar @archives,
+                    join(', ', map { basename($_) } @archives)),
+            };
+        }
+
+        $stats{issues_found} += scalar @{$entry{issues}};
+        push @results, \%entry;
+    }
+}
+
+# Output
+if ($manifest) {
+    _write_manifest(\@results, \%stats);
+}
+elsif ($json_output) {
+    _print_json(\@results, \%stats);
+}
+else {
+    _print_report(\@results, \%stats);
+}
+
+exit($strict && $stats{issues_found} > 0 ? 1 : 0);
+
+# --- Helpers ---
+
+sub _parse_meta_json {
+    my ($file) = @_;
+    open my $fh, '<', $file or return undef;
+    my $content = do { local $/; <$fh> };
+    close $fh;
+
+    # Detect Perl's \@ escape (invalid JSON but common in CPAN META files)
+    my $had_perl_escape = ($content =~ s/\\@/@/g);
+
+    my $data = eval { JSON::PP->new->utf8(0)->decode($content) };
+    if ($data && $had_perl_escape) {
+        $data->{_has_perl_escape} = 1;
+    }
+    return $data;
+}
+
+sub _parse_meta_yml {
+    my ($file) = @_;
+    open my $fh, '<', $file or return (undef, undef);
+    my $content = do { local $/; <$fh> };
+    close $fh;
+
+    my ($name)    = $content =~ /^name:\s+['"]?(.+?)['"]?\s*$/m;
+    my ($version) = $content =~ /^version:\s+['"]?(.+?)['"]?\s*$/m;
+    return ($name, $version);
+}
+
+sub _print_report {
+    my ($results, $stats) = @_;
+
+    printf "%-40s %s\n", "METACPAN-CPAN-EXTRACTED-LITE", "Integrity Report";
+    print "=" x 70, "\n\n";
+    printf "Total distributions:     %d\n", $stats->{total};
+    printf "With META.json:          %d (%d%%)\n",
+        $stats->{has_meta_json}, _pct($stats->{has_meta_json}, $stats->{total});
+    printf "With META.yml:           %d (%d%%)\n",
+        $stats->{has_meta_yml}, _pct($stats->{has_meta_yml}, $stats->{total});
+    printf "With Makefile.PL:        %d (%d%%)\n",
+        $stats->{has_makefile_pl}, _pct($stats->{has_makefile_pl}, $stats->{total});
+    printf "With Build.PL:           %d (%d%%)\n",
+        $stats->{has_build_pl}, _pct($stats->{has_build_pl}, $stats->{total});
+    printf "With lib/ directory:     %d (%d%%)\n",
+        $stats->{has_lib}, _pct($stats->{has_lib}, $stats->{total});
+    printf "With .pm files:          %d (%d%%)\n",
+        $stats->{has_pm_files}, _pct($stats->{has_pm_files}, $stats->{total});
+    print "\n";
+
+    # Group issues by severity
+    my %by_severity;
+    for my $r (@$results) {
+        for my $issue (@{$r->{issues}}) {
+            push @{$by_severity{$issue->{severity}}}, {
+                distro  => $r->{directory},
+                message => $issue->{message},
+            };
+        }
+    }
+
+    my $issue_count = 0;
+    for my $sev (qw(high medium low)) {
+        my $issues = $by_severity{$sev} or next;
+        printf "%s (%d):\n", uc($sev), scalar @$issues;
+        for my $i (@$issues) {
+            printf "  %-45s %s\n", $i->{distro}, $i->{message};
+            $issue_count++;
+        }
+        print "\n";
+    }
+
+    if ($issue_count == 0) {
+        print "No issues found.\n";
+    }
+    else {
+        printf "Total issues: %d\n", $issue_count;
+    }
+}
+
+sub _print_json {
+    my ($results, $stats) = @_;
+    my $output = {
+        stats   => $stats,
+        distros => $results,
+    };
+    print JSON::PP->new->utf8->canonical->pretty->encode($output);
+}
+
+sub _write_manifest {
+    my ($results, $stats) = @_;
+    my $output = {
+        generated    => _iso_date(),
+        description  => 'Machine-readable manifest of all CPAN distributions in this repository',
+        stats        => $stats,
+        distributions => [ map {
+            {
+                directory => $_->{directory},
+                name      => $_->{name},
+                version   => $_->{version},
+                files     => $_->{files},
+                pm_count  => $_->{pm_file_count},
+                issues    => $_->{issues},
+            }
+        } @$results ],
+    };
+
+    my $json = JSON::PP->new->utf8->canonical->pretty->encode($output);
+    open my $fh, '>', 'MANIFEST.json' or die "Cannot write MANIFEST.json: $!\n";
+    print $fh $json;
+    close $fh;
+    printf "MANIFEST.json written (%d distributions, %d issues)\n",
+        $stats->{total}, $stats->{issues_found};
+}
+
+sub _pct {
+    my ($n, $total) = @_;
+    return 0 unless $total;
+    return int($n / $total * 100 + 0.5);
+}
+
+sub _iso_date {
+    my @t = localtime;
+    return sprintf '%04d-%02d-%02dT%02d:%02d:%02d',
+        $t[5]+1900, $t[4]+1, $t[3], $t[2], $t[1], $t[0];
+}
