@@ -1,0 +1,146 @@
+#!/usr/bin/env perl
+#
+# generate-02packages - Generate a lite 02packages.details.txt from extracted distros
+#
+# Scans distros/ for .pm files and builds a package index matching
+# the format of CPAN's 02packages.details.txt.
+#
+# Usage:
+#   perl bin/generate-02packages [--dry-run]
+#
+
+use strict;
+use warnings;
+use File::Find;
+
+my $dry_run = grep { $_ eq '--dry-run' } @ARGV;
+my $distros_dir = 'distros';
+my $output_file = '02packages.details.txt';
+
+die "Must be run from repository root (distros/ not found)\n"
+    unless -d $distros_dir;
+
+my %packages;  # package_name => { version => ..., path => ... }
+
+# Scan all distros for .pm files
+find(
+    sub {
+        return unless /\.pm$/;
+        return unless -f $_;
+
+        my $full_path = $File::Find::name;
+        my $rel_path  = $full_path;
+        $rel_path =~ s{^\Q$distros_dir\E/}{};
+
+        open my $fh, '<', $_ or return;
+        my $in_pod = 0;
+        my @file_packages;
+        my %file_versions;
+        while ( my $line = <$fh> ) {
+            $in_pod = 1 if $line =~ /^=\w/;
+            $in_pod = 0 if $line =~ /^=cut/;
+            next if $in_pod;
+
+            # package Foo::Bar;
+            if ( $line =~ /^\s*package\s+([\w:]+)\s*;/ ) {
+                push @file_packages, $1;
+            }
+
+            # Collect all VERSION declarations
+            if ( $line =~ /\$(?:(\w[\w:]*?)::)?VERSION\s*=\s*['"]([^'"]+)['"]/ ) {
+                my $ns  = $1 // $file_packages[-1] // '';
+                $file_versions{$ns} = $2;
+            }
+            elsif ( $line =~ /\$(?:(\w[\w:]*?)::)?VERSION\s*=\s*eval\s+([0-9._]+)/ ) {
+                my $ns  = $1 // $file_packages[-1] // '';
+                $file_versions{$ns} = $2;
+            }
+            elsif ( $line =~ /\$(?:(\w[\w:]*?)::)?VERSION\s*=\s*([0-9][0-9._]*)\s*;/ ) {
+                my $ns  = $1 // $file_packages[-1] // '';
+                $file_versions{$ns} = $2;
+            }
+        }
+        close $fh;
+
+        for my $pkg (@file_packages) {
+            my $version = $file_versions{$pkg} // $file_versions{''} // 'undef';
+            if ( !exists $packages{$pkg}
+                || version_cmp( $version, $packages{$pkg}{version} ) > 0 )
+            {
+                $packages{$pkg} = {
+                    version => $version,
+                    path    => $rel_path,
+                };
+            }
+        }
+    },
+    $distros_dir
+);
+
+# Generate output
+my @lines;
+for my $pkg ( sort keys %packages ) {
+    my $version = $packages{$pkg}{version} // 'undef';
+    my $path    = $packages{$pkg}{path};
+    push @lines, sprintf "%-40s %10s  %s\n", $pkg, $version, $path;
+}
+
+if ($dry_run) {
+    printf "Would write %d package entries to %s\n", scalar @lines, $output_file;
+    print @lines[ 0 .. 9 ] if @lines > 0;
+    print "...\n" if @lines > 10;
+    exit 0;
+}
+
+open my $out, '>', $output_file
+    or die "Cannot write $output_file: $!\n";
+
+# Header matching CPAN format
+print $out "File:         02packages.details.txt\n";
+print $out "Description:  Package names found in metacpan-cpan-extracted-lite\n";
+print $out "Columns:      package name, version, path\n";
+print $out "Line-Count:   " . scalar(@lines) . "\n";
+print $out "Written-By:   generate-02packages\n";
+print $out "\n";
+print $out @lines;
+close $out;
+
+printf "Wrote %d package entries to %s\n", scalar @lines, $output_file;
+
+# --- Helpers ---
+
+sub find_version_after {
+    my ( $fh, $pkg ) = @_;
+    # Look at the next few lines for a $VERSION declaration
+    my $pos = tell($fh);
+    for ( 1 .. 10 ) {
+        my $line = <$fh>;
+        last unless defined $line;
+        if ( $line =~ /\$(?:\w+::)*VERSION\s*=\s*['"]([^'"]+)['"]/ ) {
+            return $1;
+        }
+        if ( $line =~ /\$(?:\w+::)*VERSION\s*=\s*eval\s+([0-9._]+)/ ) {
+            return $1;
+        }
+        # our $VERSION = 1.23;  (bare number)
+        if ( $line =~ /\$(?:\w+::)*VERSION\s*=\s*([0-9][0-9._]*)\s*;/ ) {
+            return $1;
+        }
+    }
+    seek( $fh, $pos, 0 );
+    return 'undef';
+}
+
+sub version_cmp {
+    my ( $a, $b ) = @_;
+    return 0 if ( $a // '' ) eq ( $b // '' );
+    return -1 if !defined $a || $a eq 'undef';
+    return 1  if !defined $b || $b eq 'undef';
+    # Simple numeric comparison
+    my $na = $a =~ s/^v//r;
+    my $nb = $b =~ s/^v//r;
+    $na =~ s/_//g;
+    $nb =~ s/_//g;
+    no warnings 'numeric';
+    return ( $na <=> $nb ) || ( $a cmp $b );
+}

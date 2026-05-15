@@ -1,0 +1,228 @@
+#!/usr/bin/env perl
+#
+# generate-distro-meta - Generate distro_meta/ YAML files from extracted distributions
+#
+# Scans distros/ and creates YAML metadata files in distro_meta/ matching
+# the format used by metacpan-cpan-extracted upstream.
+#
+# Usage:
+#   perl bin/generate-distro-meta [--dry-run]
+#
+
+use strict;
+use warnings;
+use File::Find;
+use File::Path qw(make_path);
+use File::Basename;
+use JSON::PP;
+
+my $dry_run = grep { $_ eq '--dry-run' } @ARGV;
+my $distros_dir = 'distros';
+my $meta_dir    = 'distro_meta';
+
+die "Must be run from repository root (distros/ not found)\n"
+    unless -d $distros_dir;
+
+my %distros;
+
+# Scan all distribution directories
+opendir my $letters_dh, $distros_dir or die "Cannot open $distros_dir: $!\n";
+for my $letter ( sort readdir $letters_dh ) {
+    next if $letter =~ /^\./;
+    my $letter_path = "$distros_dir/$letter";
+    next unless -d $letter_path;
+
+    opendir my $dh, $letter_path or next;
+    for my $distro ( sort readdir $dh ) {
+        next if $distro =~ /^\./;
+        my $distro_path = "$letter_path/$distro";
+        next unless -d $distro_path;
+
+        my $version = extract_version($distro_path, $distro);
+        $distros{"$letter/$distro"} = {
+            letter  => $letter,
+            distro  => $distro,
+            version => $version,
+        };
+    }
+    closedir $dh;
+}
+closedir $letters_dh;
+
+# Generate distro_meta YAML files
+my $generated = 0;
+my $skipped   = 0;
+
+for my $key ( sort keys %distros ) {
+    my $info   = $distros{$key};
+    my $letter = $info->{letter};
+    my $distro = $info->{distro};
+    my $version = $info->{version} // 'unknown';
+
+    my $out_dir  = "$meta_dir/$letter";
+    my $out_file = "$out_dir/$distro.yml";
+
+    if ($dry_run) {
+        printf "%-50s version: %s\n", "$letter/$distro", $version;
+        $generated++;
+        next;
+    }
+
+    make_path($out_dir) unless -d $out_dir;
+
+    open my $fh, '>', $out_file
+        or die "Cannot write $out_file: $!\n";
+    print $fh "---\n";
+    print $fh "distro: $distro\n";
+    print $fh "version: $version\n";
+    close $fh;
+    $generated++;
+}
+
+printf "\n%s %d distro_meta files (%d total distros)\n",
+    $dry_run ? 'Would generate' : 'Generated',
+    $generated, scalar keys %distros;
+
+# --- Version extraction ---
+
+sub extract_version {
+    my ($distro_path, $distro_name) = @_;
+
+    # 1. Try META.json
+    my $meta_json = "$distro_path/META.json";
+    if ( -f $meta_json ) {
+        my $version = version_from_meta_json($meta_json);
+        return $version if defined $version;
+    }
+
+    # 2. Try META.yml
+    my $meta_yml = "$distro_path/META.yml";
+    if ( -f $meta_yml ) {
+        my $version = version_from_meta_yml($meta_yml);
+        return $version if defined $version;
+    }
+
+    # 3. Try Makefile.PL / Build.PL
+    for my $build_file ( "$distro_path/Makefile.PL", "$distro_path/Build.PL" ) {
+        if ( -f $build_file ) {
+            my $version = version_from_build_file($build_file);
+            return $version if defined $version;
+        }
+    }
+
+    # 4. Try main module file ($distro_name converted to path)
+    my $module_rel = $distro_name;
+    $module_rel =~ s/-/\//g;
+    my $module_file = "$distro_path/lib/$module_rel.pm";
+    if ( -f $module_file ) {
+        my $version = version_from_pm($module_file);
+        return $version if defined $version;
+    }
+
+    # 5. Try any .pm file in lib/
+    if ( -d "$distro_path/lib" ) {
+        my $version;
+        find(
+            sub {
+                return if $version;
+                return unless /\.pm$/;
+                $version = version_from_pm($File::Find::name);
+            },
+            "$distro_path/lib"
+        );
+        return $version if defined $version;
+    }
+
+    # 6. Try .pm files in the root
+    for my $pm ( glob("$distro_path/*.pm") ) {
+        my $version = version_from_pm($pm);
+        return $version if defined $version;
+    }
+
+    # 7. Try VERSION_FROM target in Makefile.PL
+    for my $build_file ( "$distro_path/Makefile.PL" ) {
+        if ( -f $build_file ) {
+            my $target = version_from_target($build_file);
+            if ($target) {
+                my $target_file = "$distro_path/$target";
+                if ( -f $target_file ) {
+                    my $version = version_from_pm($target_file);
+                    return $version if defined $version;
+                }
+            }
+        }
+    }
+
+    return 'unknown';
+}
+
+sub version_from_meta_json {
+    my ($file) = @_;
+    open my $fh, '<', $file or return undef;
+    local $/;
+    my $content = <$fh>;
+    close $fh;
+    eval {
+        my $data = JSON::PP::decode_json($content);
+        return $data->{version} if $data->{version};
+    };
+    return undef;
+}
+
+sub version_from_meta_yml {
+    my ($file) = @_;
+    open my $fh, '<', $file or return undef;
+    while ( my $line = <$fh> ) {
+        if ( $line =~ /^version:\s+['"]?(.+?)['"]?\s*$/ ) {
+            close $fh;
+            return $1;
+        }
+    }
+    close $fh;
+    return undef;
+}
+
+sub version_from_build_file {
+    my ($file) = @_;
+    open my $fh, '<', $file or return undef;
+    local $/;
+    my $content = <$fh>;
+    close $fh;
+
+    # Match VERSION => '...' or version => '...'
+    if ( $content =~ /(?:VERSION|version)\s*(?:=>|,)\s*['"]([^'"]+)['"]/ ) {
+        return $1;
+    }
+    return undef;
+}
+
+sub version_from_pm {
+    my ($file) = @_;
+    open my $fh, '<', $file or return undef;
+    while ( my $line = <$fh> ) {
+        # $VERSION = '1.23'  or  $Module::VERSION = '1.23'
+        if ( $line =~ /\$(?:\w+::)*VERSION\s*=\s*['"]([^'"]+)['"]/ ) {
+            close $fh;
+            return $1;
+        }
+        # our $VERSION = eval 0.04;
+        if ( $line =~ /\$(?:\w+::)*VERSION\s*=\s*eval\s+([0-9._]+)/ ) {
+            close $fh;
+            return $1;
+        }
+    }
+    close $fh;
+    return undef;
+}
+
+sub version_from_target {
+    my ($file) = @_;
+    open my $fh, '<', $file or return undef;
+    local $/;
+    my $content = <$fh>;
+    close $fh;
+    if ( $content =~ /VERSION_FROM\s*(?:=>|,)\s*['"]([^'"]+)['"]/ ) {
+        return $1;
+    }
+    return undef;
+}
