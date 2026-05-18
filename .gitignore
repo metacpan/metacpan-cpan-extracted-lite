@@ -1,0 +1,10 @@
+# OS-generated files
+.DS_Store
+Thumbs.db
+
+# Perl build artifacts
+pm_to_blib
+MYMETA.*
+blib/
+_build/
+Build
