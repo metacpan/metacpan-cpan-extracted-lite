@@ -1,0 +1,54 @@
+name: Layout check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: layout-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  layout:
+    name: Directory layout
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # Every tracked file is a top-level doc, the empty `start` marker, a CI file, or lives at
+      # distros/<letter>/<Distribution>/..., with <letter> the first character of the distribution
+      # name (case ignored) and no version suffix on the distribution folder.
+      - name: Check the layout
+        shell: perl {0}
+        run: |
+          use strict;
+          use warnings;
+          my @bad;
+          my %dists;
+          open my $fh, '-|', 'git', 'ls-files', '-z' or die "git ls-files: $!";
+          local $/ = "\0";
+          while ( my $path = <$fh> ) {
+              chomp $path;
+              next if $path =~ m{\A[^/]+\.md\z} || $path eq 'start' || $path =~ m{\A\.github/};
+              if ( $path =~ m{\Adistros/([^/]+)/([^/]+)/.} ) {
+                  my ( $letter, $dist ) = ( $1, $2 );
+                  next if $dists{"$letter/$dist"}++;
+                  push @bad, "distros/$letter/$dist: letter folder is not one character"
+                      if length $letter != 1;
+                  push @bad, "distros/$letter/$dist: does not start with '$letter'"
+                      if lc substr( $dist, 0, 1 ) ne lc $letter;
+                  push @bad, "distros/$letter/$dist: version in the folder name"
+                      if $dist =~ /-v?\d+(?:\.\d+)+\z/;
+              }
+              else {
+                  push @bad, "$path: outside distros/<letter>/<Distribution>/";
+              }
+          }
+          close $fh or die "git ls-files failed";
+          print "::error::$_\n" for @bad;
+          printf "%d distributions checked, %d problems\n", scalar keys %dists, scalar @bad;
+          exit( @bad ? 1 : 0 );
